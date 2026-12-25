@@ -116,6 +116,16 @@ impl State {
         &mut self.venues[venue.index()]
     }
 
+    // Only the isolated shadow engine uses this synthetic account. Never infer
+    // real account health or balances from public data.
+    pub(super) fn refresh_shadow_account(&mut self, venue: Venue, available: Decimal) {
+        let now = self.now_ms;
+        let state = self.venue_mut(venue);
+        state.available = available;
+        state.account_ms = state.generation.map(|_| now);
+        state.account_requested_ms = state.account_ms;
+    }
+
     pub fn residual(&self) -> Decimal {
         self.venues.iter().map(|venue| venue.position).sum()
     }

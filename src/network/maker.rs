@@ -1,5 +1,7 @@
 mod hyperliquid;
 mod readback;
+#[cfg(test)]
+mod tests;
 
 pub use readback::Account;
 
@@ -42,6 +44,7 @@ struct ProtectionRequest {
 
 struct Session {
     engine: Engine,
+    shadow: Option<crate::maker::shadow::Shadow>,
     accounts: Account,
     journal: RecordSink,
     reactor: Reactor,
@@ -60,6 +63,7 @@ struct Session {
 
 pub fn run(
     engine: Engine,
+    shadow: Option<crate::maker::shadow::Assumptions>,
     accounts: Account,
     duration: Duration,
     copies: u8,
@@ -86,6 +90,14 @@ pub fn run(
             "invalid Hyperliquid account address"
         );
     }
+    ensure!(
+        shadow.is_none()
+            || (engine.observe
+                && accounts.hyperliquid.is_none()
+                && accounts.lighter.is_none()
+                && accounts.key_index.is_none()),
+        "shadow quoting requires public-only observe transport and no accounts"
+    );
     let config = &engine.config;
     let hyperliquid = if !engine.observe && config.mode.uses(Venue::Hyperliquid) {
         let account = accounts
@@ -137,6 +149,7 @@ pub fn run(
             config: config.clone(),
             seed,
             observe: engine.observe,
+            shadow,
             capture: Some(MakerCapture {
                 hyperliquid: crate::hyperliquid::TESTNET_ENDPOINT.into(),
                 lighter: format!("wss://{}{}", lighter::HOST, lighter::PATH),
@@ -144,8 +157,12 @@ pub fn run(
             }),
         },
     )?;
+    let shadow = shadow
+        .map(|assumptions| crate::maker::shadow::Shadow::new(config.clone(), seed, assumptions))
+        .transpose()?;
     let mut session = Session {
         engine,
+        shadow,
         accounts,
         journal,
         reactor,
@@ -911,7 +928,16 @@ impl Session {
                 input: input.clone(),
             },
         )?;
+        let shadow_decision = self
+            .shadow
+            .as_mut()
+            .map(|shadow| shadow.apply(seq, elapsed_ms, input.clone()))
+            .transpose()?
+            .flatten();
         let intents = self.engine.apply(seq, elapsed_ms, input)?;
+        if let Some(decision) = shadow_decision {
+            self.journal.append(None, Event::MakerShadow { decision })?;
+        }
         let mut failed = Vec::new();
         for intent in intents {
             let at = Instant::now();
@@ -951,6 +977,10 @@ impl Session {
     }
 
     fn dispatch(&mut self, intent: &Intent, enqueued_at: Instant) -> Result<()> {
+        ensure!(
+            !self.engine.observe && self.shadow.is_none(),
+            "public-only sessions cannot dispatch orders"
+        );
         let f = self
             .feeds
             .iter_mut()

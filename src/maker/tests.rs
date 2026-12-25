@@ -113,6 +113,8 @@ fn update(venue: Venue, order: &Intent, oid: u64, status: Status, filled: Decima
 
 struct Fixture {
     engine: Engine,
+    shadow: Option<shadow::Shadow>,
+    last_shadow: Option<shadow::Decision>,
     journal: JournalWriter,
     file: tempfile::NamedTempFile,
     seq: u64,
@@ -120,6 +122,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(mode: Mode) -> Result<Self> {
+        Self::new_mode(mode, false)
+    }
+
+    fn new_mode(mode: Mode, shadow: bool) -> Result<Self> {
         let file = tempfile::NamedTempFile::new()?;
         let mut journal = JournalWriter::new(file.reopen()?);
         let config = config(mode);
@@ -129,12 +135,17 @@ impl Fixture {
                 version: MAKER_FORMAT_VERSION,
                 config: config.clone(),
                 seed: 7,
-                observe: false,
+                observe: shadow,
+                shadow: shadow.then(shadow_assumptions),
                 capture: None,
             },
         )?;
         Ok(Self {
-            engine: Engine::new(config, 7, false)?,
+            engine: Engine::new(config.clone(), 7, shadow)?,
+            shadow: shadow
+                .then(|| shadow::Shadow::new(config, 7, shadow_assumptions()))
+                .transpose()?,
+            last_shadow: None,
             journal,
             file,
             seq: 1,
@@ -149,7 +160,21 @@ impl Fixture {
                 input: input.clone(),
             },
         )?;
+        self.last_shadow = self
+            .shadow
+            .as_mut()
+            .map(|shadow| shadow.apply(self.seq, at, input.clone()))
+            .transpose()?
+            .flatten();
         let intents = self.engine.apply(self.seq, at, input)?;
+        if let Some(decision) = &self.last_shadow {
+            self.journal.append(
+                None,
+                Event::MakerShadow {
+                    decision: decision.clone(),
+                },
+            )?;
+        }
         for intent in &intents {
             self.journal.append(
                 None,
@@ -158,8 +183,11 @@ impl Fixture {
                 },
             )?;
         }
-        self.seq += 1 + intents.len() as u64;
-        Ok(intents)
+        self.seq += 1 + intents.len() as u64 + u64::from(self.last_shadow.is_some());
+        Ok(self
+            .last_shadow
+            .as_ref()
+            .map_or(intents, |decision| decision.intents.clone()))
     }
 
     fn warm(&mut self, venue: Venue, generation: u64) -> Result<Vec<Intent>> {
@@ -194,7 +222,13 @@ impl Fixture {
             Ok(output)
         };
         let first = replay()?;
-        assert!(String::from_utf8_lossy(&first).contains("intent "));
+        assert!(
+            String::from_utf8_lossy(&first).contains(if self.shadow.is_some() {
+                "shadow "
+            } else {
+                "intent "
+            })
+        );
         assert_eq!(first, replay()?);
         let mut report = Vec::new();
         diagnostics::inspect(
@@ -210,6 +244,10 @@ impl Fixture {
             let mut record: serde_json::Value = serde_json::from_str(line)?;
             if !changed && record["event"] == "maker_intent" {
                 record["intent"]["ordinal"] = 3.into();
+                changed = true;
+            }
+            if !changed && record["event"] == "maker_shadow" {
+                record["decision"]["active_orders"] = 999.into();
                 changed = true;
             }
             writeln!(corrupted.as_file(), "{record}")?;
@@ -658,4 +696,13 @@ fn aged_hedgeable_residual_still_blocks_quotes_with_recovery_enabled() -> Result
             .all(Option::is_none)
     );
     Ok(())
+}
+
+#[path = "tests/recovery.rs"]
+mod recovery;
+#[path = "tests/shadow.rs"]
+mod shadow_tests;
+
+fn shadow_assumptions() -> shadow::Assumptions {
+    serde_json::from_str(include_str!("../../examples/shadow.json")).unwrap()
 }

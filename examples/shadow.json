@@ -1,0 +1,8 @@
+{
+  "fees_bps": {
+    "hyperliquid_maker": "1.5",
+    "hyperliquid_taker": "4.5",
+    "lighter_maker": "0",
+    "lighter_taker": "0"
+  }
+}

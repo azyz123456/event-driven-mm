@@ -1,6 +1,8 @@
 pub mod diagnostics;
 mod execution;
+pub mod fees;
 mod hedge;
+pub mod shadow;
 pub mod state;
 mod strategy;
 #[cfg(test)]

@@ -10,10 +10,10 @@ use crate::order_test::{Config, Input, Outcome};
 pub const FORMAT_VERSION: u32 = 1;
 pub const ORDER_FORMAT_VERSION: u32 = 2;
 pub const REACTOR_FORMAT_VERSION: u32 = 3;
-pub const MAKER_FORMAT_VERSION: u32 = 5;
+pub const MAKER_FORMAT_VERSION: u32 = 6;
 
 pub fn supported_maker_version(version: u32) -> bool {
-    matches!(version, 4 | MAKER_FORMAT_VERSION)
+    matches!(version, 4 | 5 | MAKER_FORMAT_VERSION)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -51,6 +51,8 @@ pub enum Event {
         seed: u64,
         observe: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow: Option<maker::shadow::Assumptions>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         capture: Option<MakerCapture>,
     },
     MakerInput {
@@ -59,6 +61,9 @@ pub enum Event {
     },
     MakerIntent {
         intent: maker::Intent,
+    },
+    MakerShadow {
+        decision: maker::shadow::Decision,
     },
     MakerPrepared {
         intent_id: u64,

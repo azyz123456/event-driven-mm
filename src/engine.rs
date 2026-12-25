@@ -83,6 +83,7 @@ fn follow(
                         config,
                         seed,
                         observe,
+                        shadow,
                         ..
                     },
                 seq,
@@ -97,9 +98,10 @@ fn follow(
                     crate::event::supported_maker_version(version),
                     "unsupported maker format {version}"
                 );
-                session = Some(Session::Maker(Box::new(maker::diagnostics::Replay::new(
-                    maker::Engine::new(config, seed, observe)?,
-                ))));
+                session = Some(Session::Maker(Box::new(
+                    maker::diagnostics::Replay::new(maker::Engine::new(config, seed, observe)?)
+                        .with_shadow(shadow)?,
+                )));
             }
             record => {
                 let seq = record.seq;

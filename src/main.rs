@@ -71,7 +71,7 @@ enum Command {
         #[arg(long)]
         latency: bool,
     },
-    /// Run a market-making session on testnet or capture public feeds in observe mode.
+    /// Trade on testnet, capture public feeds, or journal hypothetical shadow quotes.
     Maker {
         #[arg(long)]
         config: PathBuf,
@@ -81,6 +81,12 @@ enum Command {
         log: PathBuf,
         #[arg(long)]
         observe: bool,
+        /// Run public-feed quote decisions with local acknowledgments and no fills or orders sent.
+        #[arg(long, requires = "shadow_config", conflicts_with_all = ["observe", "hyperliquid_account", "lighter_account", "lighter_key_index"])]
+        shadow: bool,
+        /// Explicit fee assumptions for public-feed shadow decisions.
+        #[arg(long, requires = "shadow")]
+        shadow_config: Option<PathBuf>,
         #[arg(long)]
         hyperliquid_account: Option<String>,
         #[arg(long)]
@@ -185,6 +191,8 @@ fn main() -> Result<()> {
             duration_secs,
             log,
             observe,
+            shadow,
+            shadow_config,
             hyperliquid_account,
             lighter_account,
             lighter_key_index,
@@ -197,12 +205,23 @@ fn main() -> Result<()> {
             let mut bytes = [0; 8];
             getrandom::fill(&mut bytes).map_err(|error| anyhow!("seed maker session: {error}"))?;
             let seed = (u64::from_le_bytes(bytes) % ((1 << 26) - 1)) + 1;
-            let engine = maker::Engine::new(config, seed, observe)?;
+            let engine = maker::Engine::new(config, seed, observe || shadow)?;
+            let shadow = shadow_config
+                .map(|path| -> Result<maker::shadow::Assumptions> {
+                    let assumptions: maker::shadow::Assumptions = serde_json::from_reader(
+                        File::open(&path)
+                            .with_context(|| format!("open shadow config {}", path.display()))?,
+                    )?;
+                    assumptions.fees_bps.validate()?;
+                    Ok(assumptions)
+                })
+                .transpose()?;
             let clock = Arc::new(Latency::new());
             let (journal, _) = file_queue(create_journal(&log)?, read_journal(&log)?, clock);
             install_maker_interrupt()?;
             network::maker::run(
                 engine,
+                shadow,
                 network::maker::Account {
                     hyperliquid: hyperliquid_account,
                     lighter: lighter_account,

@@ -19,6 +19,7 @@ use crate::event::{Event, Record, supported_maker_version};
 use crate::intent::Side;
 use crate::journal::JournalReader;
 use crate::maker::diagnostics::Replay;
+use crate::maker::fees::FeeOverrides;
 use crate::maker::{Action, Engine, HedgePolicy, Input, Intent, Mode, Venue};
 
 use self::clock::{Clock, jitter};
@@ -44,42 +45,6 @@ pub enum Flow {
 struct Model {
     fees_bps: Option<FeeOverrides>,
     scenarios: Vec<Scenario>,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct FeeOverrides {
-    hyperliquid_maker: Decimal,
-    hyperliquid_taker: Decimal,
-    lighter_maker: Decimal,
-    lighter_taker: Decimal,
-}
-
-impl FeeOverrides {
-    fn validate(self) -> Result<()> {
-        for value in [self.hyperliquid_maker, self.lighter_maker] {
-            ensure!(
-                (-Decimal::from(100)..=Decimal::from(100)).contains(&value),
-                "maker fee override outside ±100 bps"
-            );
-        }
-        for value in [self.hyperliquid_taker, self.lighter_taker] {
-            ensure!(
-                (Decimal::ZERO..=Decimal::from(100)).contains(&value),
-                "taker fee override outside 0 to 100 bps"
-            );
-        }
-        Ok(())
-    }
-
-    fn apply(self, venue: Venue, instrument: &mut crate::maker::Instrument) {
-        let (maker, taker) = match venue {
-            Venue::Hyperliquid => (self.hyperliquid_maker, self.hyperliquid_taker),
-            Venue::Lighter => (self.lighter_maker, self.lighter_taker),
-        };
-        instrument.maker_fee = maker / Decimal::from(10_000);
-        instrument.taker_fee = taker / Decimal::from(10_000);
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -674,6 +639,7 @@ pub fn run(
         config,
         seed: session_seed,
         observe,
+        shadow,
         capture,
     } = start.event
     else {
@@ -737,7 +703,8 @@ pub fn run(
         .collect::<Result<Vec<_>>>()?;
     let mut reader = open(log)?;
     reader.next_record()?;
-    let mut original = Replay::new(Engine::new(config, session_seed, observe)?);
+    let mut original =
+        Replay::new(Engine::new(config, session_seed, observe)?).with_shadow(shadow)?;
     let mut marks = Marks::new();
     let mut observed_prints = BTreeSet::new();
     let mut books = [0_u64; 2];

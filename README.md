@@ -2,6 +2,8 @@
 
 Event-Driven MM is a Rust market-making and execution research stack for **Lighter and Hyperliquid**, with Python tools for analyzing BTC perpetual markets. It records market data and order events, replays trading decisions deterministically, and lets you compare quote and hedge policies on the same historical tape. Use it to trace why an order was placed or canceled, see how partial fills affect inventory, and test how fees, latency, and queue assumptions change simulated execution.
 
+Public-feed shadow quoting runs the strategy with hypothetical orders and records each decision without exchange credentials. Recovery tests exercise cancellation races, reconnects, and startup with existing orders.
+
 The maker supports either venue on its own or a hedged mode that posts on Lighter and sends price-limited Hyperliquid immediate-or-cancel (IOC) orders after confirmed fills. Signed execution uses **testnet**. Historical studies use public market data, and calibration against signed fills remains open.
 
 [Quick start](#quick-start) · [Architecture](#architecture) · [Execution simulator](#execution-simulator) · [Testnet workflows](#testnet-workflows) · [Research](#btc-short-horizon-research) · [Inventory benchmark](#inventory-skew-benchmark)
@@ -34,6 +36,7 @@ The first command regenerates the placement and cancellation intents and reports
 | Record public Hyperliquid order-book snapshots and print midpoints | `capture` |
 | Verify a session offline and regenerate recorded order intents | `replay` |
 | Record Lighter and Hyperliquid feeds without submitting orders | `maker --observe` |
+| Evaluate hypothetical quotes on public feeds and replay their decisions | `maker --shadow --shadow-config examples/shadow.json` |
 | Exercise signed execution on testnet | `order-test` for one Hyperliquid order or `maker` for market making |
 | Inspect feed timing, fills, and hedge completion in a maker journal | `inspect-maker` |
 | Compare alternative execution policies on a finished hedged journal | `simulate` |
@@ -58,7 +61,7 @@ test -s "$work/live.csv" && cmp "$work/live.csv" "$work/replay.csv"
 
 ### Journals and timing
 
-Journals are newline-delimited JSON and replay follows their recorded sequence order. Public capture journals begin with `session_start` and preserve WebSocket payloads above TLS. Maker journals begin with `maker_start` and record the effective config, normalized inputs, intents, and terminal state. Current maker journals use v5, which adds trade price, size, and aggressor side. Replay also reads v4 maker journals and earlier capture and order-test formats. Signing keys, request signatures, and authentication tokens stay out of the journal. [Event schema](src/event.rs) · [Journal](src/journal.rs)
+Journals are newline-delimited JSON and replay follows their recorded sequence order. Public capture journals begin with `session_start` and preserve WebSocket payloads above TLS. Maker journals begin with `maker_start` and record the effective config, normalized inputs, intents, and terminal state. Current maker journals use v6, which records shadow assumptions and separate `maker_shadow` decisions. V5 introduced trade price, size, and aggressor side. Replay also reads v4/v5 maker journals and earlier capture and order-test formats. Signing keys, request signatures, and authentication tokens stay out of the journal. [Event schema](src/event.rs) · [Journal](src/journal.rs)
 
 `capture --latency` and `order-test --latency` show sample counts and approximate p50, p95, and p99 for available stages such as receive-to-read, read-to-decode, journal-to-engine, first socket write, and signed journal sync. Linux can supply a kernel timestamp for the receive batch that completed the message. macOS uses userspace timestamps. Recorded timer events carry scheduled and actual firing times and skipped intervals where applicable. Replay processing time is measured separately with `simulate --measure-processing`, which times local handling of already-decoded market events without trace output. [Latency instrumentation](src/latency.rs) · [Receive timestamps](src/network/rx_timestamp.rs)
 
@@ -89,7 +92,7 @@ In single-venue mode the skewed midpoint prices are the raw quotes. In hedged mo
 
 The simulator verifies the source journal's recorded intents and replays the market tape under a configurable set of execution policies.
 
-- **Closed loop** (`--mode closed-loop`) simulates Lighter orders and fills as well as Hyperliquid hedges. Acknowledgments, partial fills, and cancellations change the strategy's next decisions. Use a finished v5 hedged maker journal with detailed Lighter trades.
+- **Closed loop** (`--mode closed-loop`) simulates Lighter orders and fills as well as Hyperliquid hedges. Acknowledgments, partial fills, and cancellations change the strategy's next decisions. Use a finished v5/v6 hedged maker journal with detailed Lighter trades.
 - **Fixed fills** (`--mode fixed-fills`) keeps the recorded Lighter maker fills from a signed capture and simulates Hyperliquid execution. V4 journals can support the IOC comparison. Passive hedging requires detailed Hyperliquid trades.
 
 The example model compares IOC and passive-then-IOC hedges with different latency, fee, and queue assumptions. The first scenario is the reference for PnL deltas. Choose explicit `fees_bps` for an observe-only tape or use `null` to use the recorded instrument fees from a signed capture. Set `inventory_skew` to `false` in a simulation scenario for an unskewed baseline with the same risk bounds. An optional `--trace` captures intents, acknowledgments, and fills, while `--measure-processing` records timing distributions with tracing off. [Example simulation model](examples/simulation.json)
@@ -115,6 +118,26 @@ cargo run --locked -- inspect-maker --log "$work/observe.jsonl"
 ```
 
 Use `inspect-maker --step` to walk the journal, or `--feed-copies` on the observe command to compare redundant feed arrivals. The inspection report includes book and trade timing, maker fill markouts at 100 ms, 1 second, and 5 seconds, hedge completion and latency, and matched fill edge after fees. A 24-hour observe soak can use `--duration-secs 86400`.
+
+### Shadow quotes on public feeds
+
+Shadow mode runs the ordinary quote strategy and order reconciliation in an isolated virtual ledger. It supports all three maker modes and uses the same testnet public feeds as observe mode. It requires no account addresses or signing keys; account arguments and `--observe` conflict with `--shadow`. The transport does not load signers, subscribe to private account data, or dispatch shadow actions.
+
+```sh
+work=$(mktemp -d)
+cargo run --locked -- maker --config examples/maker-testnet.json \
+  --shadow --shadow-config examples/shadow.json \
+  --duration-secs 60 --log "$work/shadow.jsonl"
+cargo run --locked -- replay --log "$work/shadow.jsonl" > "$work/decisions.txt"
+cargo run --locked -- inspect-maker --log "$work/shadow.jsonl"
+cargo run --locked -- research-export --log "$work/shadow.jsonl" > "$work/shadow-export.jsonl"
+```
+
+The required [shadow assumptions](examples/shadow.json) set maker/taker fees explicitly. The sample uses 1.5/4.5 bps for Hyperliquid and 0/0 bps for Lighter as experiment assumptions, not an account's verified fee tier. These override public metadata only inside the shadow ledger and are saved in the journal header. This matters because public Hyperliquid metadata has no account-specific fee rates.
+
+Each non-diagnostic input produces a `maker_shadow` record containing its causal sequence, elapsed time, desired bid/ask prices and sizes, first global blocking condition, hypothetical place/cancel intents, and remaining virtual order count. A missing desired side with no global blocker means sizing, pricing, or depth constraints prevented that quote. Desired quotes with no action can reflect an unchanged working order, minimum quote interval, or Lighter action budget. Public trade prints and duplicate-arrival diagnostics do not create fills or additional decisions. Recorded ticks drive freshness checks and cancellations. `replay` verifies every decision and rejects missing, duplicated, or altered records; `inspect-maker` reports shadow counts separately from real order/fill diagnostics.
+
+Shadow orders receive immediate local acknowledgments, always start with zero inventory, and never fill. Collateral and cancellation protection are assumed sufficient. Price bounds, book freshness, quote cooldowns, and action budgets still apply. A disconnected maker venue cannot cancel even hypothetical orders until reconnecting; inspect `shadow.active_orders` for outstanding virtual orders at shutdown. `end.clean` describes the public capture, not exchange execution. Use shadow runs to inspect prices, quote churn, and gating behavior. Fill quality, inventory evolution, and PnL require the execution simulator or signed sessions. A hedged shadow journal can feed `simulate --mode closed-loop` with explicit simulator fees; it cannot supply a fixed-fill calibration baseline. [Shadow engine](src/maker/shadow.rs) · [Shadow tests](src/maker/tests/shadow.rs)
 
 ### Test one Hyperliquid order
 
@@ -152,7 +175,20 @@ cargo test --locked
 python -m unittest research.test_research
 ```
 
-Rust tests use local TLS peers and fixture journals to exercise replay parity, order lifecycle races, partial writes, timers, receive timestamps, and lost replies. Install the [pinned Python dependencies](research/requirements.txt) before running the research tests. The optional Lighter signer ABI test uses the official shared library and signs without submitting an order. Run it with `LIGHTER_TESTNET_SIGNER_LIB` set and `cargo test --locked signs_with_the_official_lighter_library -- --ignored`.
+[GitHub Actions](.github/workflows/ci.yml) runs formatting, Clippy with warnings denied, and the Rust suite on Linux and macOS, plus the Python research tests on Linux. Tests use local TLS peers and fixture journals and require no exchange accounts. The recovery tests verify the complete generated intent stream through replay, including tamper detection.
+
+| Failure or boundary | Required behavior |
+|---|---|
+| Maker fill races with cancellation | Both arrival orders and both trade directions book the fill once, hedge the actual quantity, and wait for outstanding fill reports. |
+| Disconnect during a partial IOC hedge | Cancel maker quotes, keep the original hedge unresolved, and issue only the confirmed remainder after reconnection, account verification, terminal status, and missing fills. |
+| Placement acknowledgment is lost | Cancel using the original client ID after reconnecting. An empty open-order snapshot alone cannot authorize replacement. |
+| New process encounters an existing order or position | Block quoting until authoritative account data is flat and empty. This tests safe startup; automatic adoption or continuation of an earlier signed session is not implemented. |
+| Shadow order reaches the dispatch boundary | Reject it before signing or socket access. Private events are rejected by shadow replay, and account CLI arguments are rejected before creating a journal. |
+| Shadow feed becomes stale, gaps, or reconnects | Cancel or withhold quotes as dictated by the same strategy gates and reconciliation used in trading; replay produces identical decisions. |
+
+[Recovery scenarios](src/maker/tests/recovery.rs) · [Transport isolation test](src/network/maker/tests.rs) · [CLI restrictions](tests/shadow.rs)
+
+Existing tests also cover partial writes, timers, receive timestamps, backpressure, and lost replies. Install the [pinned Python dependencies](research/requirements.txt) before running the research tests. The optional Lighter signer ABI test uses the official shared library and signs without submitting an order. Run it with `LIGHTER_TESTNET_SIGNER_LIB` set and `cargo test --locked signs_with_the_official_lighter_library -- --ignored`.
 
 ## BTC short-horizon research
 

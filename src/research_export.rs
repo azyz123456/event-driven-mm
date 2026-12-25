@@ -15,6 +15,7 @@ pub fn run(mut reader: RecordSource, mut output: impl Write) -> Result<()> {
         config,
         seed,
         observe,
+        shadow,
         capture,
     } = start.event
     else {
@@ -25,9 +26,9 @@ pub fn run(mut reader: RecordSource, mut output: impl Write) -> Result<()> {
         "unsupported maker journal version"
     );
     let header = json!({"type":"header", "journal_version":version, "start_unix_ms":start.local_time_unix_ms,
-        "strategy":config, "observe":observe, "capture":capture});
+        "strategy":config, "observe":observe, "shadow":shadow, "capture":capture});
     line(&mut output, &header)?;
-    let mut replay = Replay::new(Engine::new(config, seed, observe)?);
+    let mut replay = Replay::new(Engine::new(config, seed, observe)?).with_shadow(shadow)?;
     let mut at_us = 0;
     while let Some(record) = reader.next(&|| true)? {
         let seq = record.seq;
@@ -55,6 +56,9 @@ pub fn run(mut reader: RecordSource, mut output: impl Write) -> Result<()> {
                     | Input::Instrument { .. } => data = Some(serde_json::to_value(input)?),
                     _ => {}
                 }
+            }
+            Event::MakerShadow { decision } => {
+                data = Some(json!({"type":"shadow_decision", "decision":decision}));
             }
             Event::MakerIntent { intent } => {
                 data = Some(json!({"type":"intent", "intent": intent}))

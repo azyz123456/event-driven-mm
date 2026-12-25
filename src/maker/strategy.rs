@@ -6,29 +6,55 @@ use crate::intent::Side;
 
 pub const SIDES: [Side; 2] = [Side::Buy, Side::Sell];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 pub struct Quote {
     pub price: Decimal,
     pub size: Decimal,
     pub guard_price: Decimal,
 }
 
+/// The first global gate preventing quotes. Shared by trading and shadow reports.
+#[derive(Clone, Copy, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Blocker {
+    Stopping,
+    ProtectionUnavailable,
+    AccountUnverified,
+    MakerBookUnavailable,
+    HedgeNotReady,
+    PreviousGenerationOrder,
+}
+
+pub fn blocker(config: &Config, state: &State) -> Option<Blocker> {
+    let venue = config.mode.maker();
+    if state.stop_ms.is_some() {
+        Some(Blocker::Stopping)
+    } else if config.mode == Mode::Hyperliquid
+        && state
+            .protection_ms
+            .is_none_or(|expires| expires <= state.now_ms + 5_000)
+    {
+        Some(Blocker::ProtectionUnavailable)
+    } else if !state.account_verified(venue, config) {
+        Some(Blocker::AccountUnverified)
+    } else if !state.book_fresh(venue, config) {
+        Some(Blocker::MakerBookUnavailable)
+    } else if config.mode == Mode::Hedged && !hedge_ready(config, state) {
+        Some(Blocker::HedgeNotReady)
+    } else if state.active_orders().any(|(_, order)| {
+        order.venue == venue
+            && !order.done()
+            && Some(order.generation) != state.venue(venue).generation
+    }) {
+        Some(Blocker::PreviousGenerationOrder)
+    } else {
+        None
+    }
+}
+
 pub fn desired(config: &Config, state: &State, inventory_skew: bool) -> [Option<Quote>; 2] {
     let venue = config.mode.maker();
-    if state.stop_ms.is_some()
-        || (config.mode == Mode::Hyperliquid
-            && state
-                .protection_ms
-                .is_none_or(|expires| expires <= state.now_ms + 5_000))
-        || !state.account_verified(venue, config)
-        || !state.book_fresh(venue, config)
-        || (config.mode == Mode::Hedged && !hedge_ready(config, state))
-        || state.active_orders().any(|(_, order)| {
-            order.venue == venue
-                && !order.done()
-                && Some(order.generation) != state.venue(venue).generation
-        })
-    {
+    if blocker(config, state).is_some() {
         return [None; 2];
     }
 

@@ -15,6 +15,8 @@ use super::{Action, End, Engine, Fill, Input, Intent, Kind, Venue};
 pub struct Replay {
     pub(crate) engine: Engine,
     generated: VecDeque<Intent>,
+    shadow: Option<super::shadow::Shadow>,
+    shadow_pending: Option<super::shadow::Decision>,
     end: Option<End>,
 }
 
@@ -23,8 +25,27 @@ impl Replay {
         Self {
             engine,
             generated: VecDeque::new(),
+            shadow: None,
+            shadow_pending: None,
             end: None,
         }
+    }
+
+    pub fn with_shadow(mut self, assumptions: Option<super::shadow::Assumptions>) -> Result<Self> {
+        ensure!(
+            assumptions.is_none() || self.engine.observe,
+            "shadow journal requires observe transport"
+        );
+        self.shadow = assumptions
+            .map(|assumptions| {
+                super::shadow::Shadow::new(
+                    self.engine.config.clone(),
+                    self.engine.seed,
+                    assumptions,
+                )
+            })
+            .transpose()?;
+        Ok(self)
     }
 
     pub fn apply(&mut self, record: Record, output: &mut impl Write) -> Result<()> {
@@ -32,8 +53,30 @@ impl Replay {
         match record.event {
             Event::MakerInput { elapsed_ms, input } => {
                 ensure!(self.generated.is_empty(), "missing recorded maker intent");
+                ensure!(
+                    self.shadow_pending.is_none(),
+                    "missing recorded shadow decision"
+                );
+                self.shadow_pending = self
+                    .shadow
+                    .as_mut()
+                    .map(|shadow| shadow.apply(record.seq, elapsed_ms, input.clone()))
+                    .transpose()?
+                    .flatten();
                 self.generated
                     .extend(self.engine.apply(record.seq, elapsed_ms, input)?);
+            }
+            Event::MakerShadow { decision } => {
+                let expected = self
+                    .shadow_pending
+                    .take()
+                    .context("unexpected shadow decision")?;
+                ensure!(
+                    decision == expected,
+                    "shadow decision mismatch at trigger {}",
+                    decision.caused_by_seq
+                );
+                writeln!(output, "shadow {}", serde_json::to_string(&expected)?)?;
             }
             Event::MakerIntent { intent } => {
                 let generated = self
@@ -48,6 +91,10 @@ impl Replay {
                 writeln!(output, "intent {}", serde_json::to_string(&generated)?)?;
             }
             Event::MakerEnd { summary } => {
+                ensure!(
+                    self.shadow_pending.is_none(),
+                    "missing recorded shadow decision"
+                );
                 ensure!(
                     self.generated.is_empty(),
                     "maker end before recorded intent"
@@ -72,6 +119,10 @@ impl Replay {
     }
 
     pub fn finish(self) -> Result<End> {
+        ensure!(
+            self.shadow_pending.is_none(),
+            "missing recorded shadow decision"
+        );
         ensure!(self.generated.is_empty(), "missing recorded maker intent");
         self.end.context("maker journal has no end record")
     }
@@ -87,6 +138,7 @@ pub fn inspect(
         config,
         seed,
         observe,
+        shadow,
         version,
         ..
     } = record.event
@@ -97,7 +149,7 @@ pub fn inspect(
         record.seq == 0 && supported_maker_version(version),
         "invalid maker session start"
     );
-    let mut replay = Replay::new(Engine::new(config, seed, observe)?);
+    let mut replay = Replay::new(Engine::new(config, seed, observe)?).with_shadow(shadow)?;
     let mut stats = Report::default();
     let mut line = String::new();
     while let Some(record) = reader.next(&|| true)? {
@@ -147,6 +199,15 @@ pub fn inspect(
         json!({
             "duration_ms": duration_ms, "venues": venues, "end": end, "last_observed": last_observed,
             "diagnostics": stats.summary(duration_ms),
+            "shadow": shadow.map(|assumptions| json!({
+                "fees_bps": assumptions.fees_bps,
+                "assumptions": "zero inventory, sufficient collateral and protection, immediate local acknowledgments, no fills",
+                "decisions": stats.shadow_decisions,
+                "placements": stats.shadow_placements,
+                "cancels": stats.shadow_cancels,
+                "active_orders": stats.shadow_active_orders,
+                "blocked_decisions": stats.shadow_blocked,
+            })),
         })
     )?;
     Ok(())
@@ -154,6 +215,11 @@ pub fn inspect(
 
 #[derive(Default)]
 struct Report {
+    shadow_decisions: u64,
+    shadow_placements: u64,
+    shadow_cancels: u64,
+    shadow_active_orders: usize,
+    shadow_blocked: u64,
     intents: u64,
     cancels: u64,
     placements: u64,
@@ -241,6 +307,17 @@ impl Report {
                 }
                 _ => {}
             },
+            Event::MakerShadow { decision } => {
+                self.shadow_decisions += 1;
+                self.shadow_blocked += u64::from(decision.blocker.is_some());
+                self.shadow_active_orders = decision.active_orders;
+                for intent in &decision.intents {
+                    match intent.action {
+                        Action::Place { .. } => self.shadow_placements += 1,
+                        Action::Cancel { .. } => self.shadow_cancels += 1,
+                    }
+                }
+            }
             Event::MakerIntent { intent } => {
                 self.intents += 1;
                 match intent.action {
