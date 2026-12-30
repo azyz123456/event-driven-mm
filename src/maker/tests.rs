@@ -698,6 +698,8 @@ fn aged_hedgeable_residual_still_blocks_quotes_with_recovery_enabled() -> Result
     Ok(())
 }
 
+#[path = "tests/calibration.rs"]
+mod calibration;
 #[path = "tests/recovery.rs"]
 mod recovery;
 #[path = "tests/shadow.rs"]

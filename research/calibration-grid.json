@@ -1,0 +1,93 @@
+{
+  "fees_bps": null,
+  "scenarios": [
+    {
+      "name": "ioc_1ms",
+      "hedge": {
+        "kind": "ioc"
+      },
+      "outbound_us": 1000,
+      "inbound_us": 1000,
+      "jitter_us": 2000,
+      "cancel_ahead": "0",
+      "extra_taker_fee_bps": "0"
+    },
+    {
+      "name": "ioc_5ms",
+      "hedge": {
+        "kind": "ioc"
+      },
+      "outbound_us": 5000,
+      "inbound_us": 5000,
+      "jitter_us": 2000,
+      "cancel_ahead": "0",
+      "extra_taker_fee_bps": "0"
+    },
+    {
+      "name": "ioc_12ms",
+      "hedge": {
+        "kind": "ioc"
+      },
+      "outbound_us": 12000,
+      "inbound_us": 12000,
+      "jitter_us": 2000,
+      "cancel_ahead": "0",
+      "extra_taker_fee_bps": "0"
+    },
+    {
+      "name": "ioc_25ms",
+      "hedge": {
+        "kind": "ioc"
+      },
+      "outbound_us": 25000,
+      "inbound_us": 25000,
+      "jitter_us": 2000,
+      "cancel_ahead": "0",
+      "extra_taker_fee_bps": "0"
+    },
+    {
+      "name": "ioc_50ms",
+      "hedge": {
+        "kind": "ioc"
+      },
+      "outbound_us": 50000,
+      "inbound_us": 50000,
+      "jitter_us": 2000,
+      "cancel_ahead": "0",
+      "extra_taker_fee_bps": "0"
+    },
+    {
+      "name": "ioc_100ms",
+      "hedge": {
+        "kind": "ioc"
+      },
+      "outbound_us": 100000,
+      "inbound_us": 100000,
+      "jitter_us": 2000,
+      "cancel_ahead": "0",
+      "extra_taker_fee_bps": "0"
+    },
+    {
+      "name": "ioc_150ms",
+      "hedge": {
+        "kind": "ioc"
+      },
+      "outbound_us": 150000,
+      "inbound_us": 150000,
+      "jitter_us": 2000,
+      "cancel_ahead": "0",
+      "extra_taker_fee_bps": "0"
+    },
+    {
+      "name": "ioc_300ms",
+      "hedge": {
+        "kind": "ioc"
+      },
+      "outbound_us": 300000,
+      "inbound_us": 300000,
+      "jitter_us": 2000,
+      "cancel_ahead": "0",
+      "extra_taker_fee_bps": "0"
+    }
+  ]
+}

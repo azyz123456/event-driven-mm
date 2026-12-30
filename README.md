@@ -4,7 +4,7 @@ Event-Driven MM is a Rust market-making and execution research stack for **Light
 
 Public-feed shadow quoting runs the strategy with hypothetical orders and records each decision without exchange credentials. Recovery tests exercise cancellation races, reconnects, and startup with existing orders.
 
-The maker supports either venue on its own or a hedged mode that posts on Lighter and sends price-limited Hyperliquid immediate-or-cancel (IOC) orders after confirmed fills. Signed execution uses **testnet**. Historical studies use public market data, and calibration against signed fills remains open.
+The maker supports either venue on its own or a hedged mode that posts on Lighter and sends price-limited Hyperliquid immediate-or-cancel (IOC) orders after confirmed fills. Signed execution uses **testnet**. Historical studies use public market data. A signed testnet calibration workflow captures sessions, compares observed and simulated hedge execution, and validates frozen settings on later sessions. Actual signed-fill calibration evidence remains pending.
 
 [Quick start](#quick-start) · [Architecture](#architecture) · [Execution simulator](#execution-simulator) · [Testnet workflows](#testnet-workflows) · [Research](#btc-short-horizon-research) · [Inventory benchmark](#inventory-skew-benchmark)
 
@@ -38,6 +38,7 @@ The first command regenerates the placement and cancellation intents and reports
 | Record Lighter and Hyperliquid feeds without submitting orders | `maker --observe` |
 | Evaluate hypothetical quotes on public feeds and replay their decisions | `maker --shadow --shadow-config examples/shadow.json` |
 | Exercise signed execution on testnet | `order-test` for one Hyperliquid order or `maker` for market making |
+| Capture signed calibration sessions and compare execution assumptions | `python -m research.calibration capture`, `fit`, and `validate` |
 | Inspect feed timing, fills, and hedge completion in a maker journal | `inspect-maker` |
 | Compare alternative execution policies on a finished hedged journal | `simulate` |
 | Export receipt-timed books, trades, order events, and fills for analysis | `research-export` |
@@ -168,11 +169,64 @@ cargo run --locked -- maker --config examples/maker-testnet.json \
 
 The maker prices against executable hedge depth and manages one post-only maker order per side. It cancels resting quotes when books or connections go stale and reconciles accounts and orders before quoting again. Shutdown cancels and reconciles orders on duration expiry, Ctrl-C, or SIGTERM. Hedged sessions report failure if residual exposure, unresolved orders, or unverified accounts persist past the recovery deadline. IOC hedging is the default. The optional passive-then-IOC policy requires acknowledged Hyperliquid scheduled cancellation, then waits for confirmed cancellation and outstanding fill reports before taking the remainder.
 
+### Signed testnet calibration
+
+The [calibration workflow](research/calibration.py) wraps signed capture and the fixed-fill simulator. It measures IOC hedging conditional on actual Lighter maker fills. It supports hedged mode with IOC execution, preserves the recorded strategy and instrument fees, and writes a report with charts and per-order measurements. It does not estimate maker fill probability or queue position.
+
+Build the binary and install the [research dependencies](research/requirements.txt). For capture, configure the three signing environment variables and account arguments described above. Start each session with **flat positions on both venues and no working orders**. A clean hedged shutdown can leave offsetting positions; flatten those through testnet or use fresh isolated accounts before the next session. The capture manifest records ending positions and whether another session needs that reset.
+
+```sh
+cargo build --release --locked
+work=$(mktemp -d)
+python -m research.calibration capture --config examples/maker-testnet.json \
+  --hyperliquid-account "$TESTNET_ACCOUNT" \
+  --lighter-account "$LIGHTER_ACCOUNT_INDEX" --lighter-key-index "$LIGHTER_API_KEY_INDEX" \
+  --duration-secs 60 --out "$work/train"
+
+python -m research.calibration fit --log "$work/train/session.jsonl" \
+  --out "$work/calibration"
+
+# After resetting both testnet accounts to flat, collect a separate later session.
+python -m research.calibration capture --config examples/maker-testnet.json \
+  --hyperliquid-account "$TESTNET_ACCOUNT" \
+  --lighter-account "$LIGHTER_ACCOUNT_INDEX" --lighter-key-index "$LIGHTER_API_KEY_INDEX" \
+  --duration-secs 60 --out "$work/held-out"
+python -m research.calibration validate --log "$work/held-out/session.jsonl" \
+  --calibration "$work/calibration" --out "$work/validation"
+```
+
+A capture duration is a quoting window, not a guaranteed process runtime. Ctrl-C and SIGTERM are forwarded to the Rust engine, which retains its cancellation/reconciliation recovery deadline. Failed runs retain their journal and diagnostics and are never automatically retried. Signing credentials stay in the environment and are passed to the existing Rust signer process; the wrapper does not save them. All output directories must be new.
+
+`fit` accepts multiple journals after `--log`. It verifies replay parity, signed preparation/first-write evidence, testnet endpoints, resolved orders, and actual fills on both legs. The default evidence screen requires at least **20 filled maker orders, 20 filled IOC orders, 20 IOC response and slippage observations, and 20 completed residual episodes per session**. A 60-second run may not produce enough fills. Insufficient samples produce a report but no `model.json`; collect more qualifying sessions or deliberately adjust `--min-samples`. This threshold is an evidence screen, not a statistical confidence guarantee. Exit code 2 means insufficient evidence, 1 means an error, and 0 means the requested report/capture completed.
+
+The [default candidate grid](research/calibration-grid.json) compares 1, 5, 12, 25, 50, 100, 150, and 300 ms each way, with up to 2 ms of seeded jitter. Supply `--candidates` to test another IOC timing grid. One-way delays are assumptions: receipt-clock responses cannot identify outbound, venue processing, and inbound latency separately. Candidate selection minimizes equal-weight relative errors in IOC response p50/p95, quantity fill fraction, adverse slippage, and median residual completion time. Scale floors are 1 ms, 0.05 fill fraction, and 1 bp; sessions receive equal weight. Unresolved candidates are excluded. PnL is reported but never used to select latency settings.
+
+| Measurement | Definition and interpretation |
+|---|---|
+| Response timing | Intent to the first order update or confirmed fill, with p50/p95/p99 and sample counts. Per-order rows distinguish WebSocket updates, local/readback updates, and fills; polling may increase observed response time. |
+| IOC outcomes | Empty, partial, full, unresolved; filled/requested base quantity. A terminal update still waits for outstanding fill reports. |
+| Hedge slippage | Size-weighted signed difference between fill price and fresh local opposite touch at intent time, in bps. Positive means worse execution; this is not venue-arrival slippage. |
+| Residual exposure | Time from becoming nonzero to returning flat or changing sign, plus censored open-tail age, maximum age, and integrated absolute net inventory. |
+| Fees and PnL | Recorded fill fees and final marked PnL from Rust. Fixed maker fills hold maker selection constant; funding remains excluded. |
+
+Every comparison saves `calibration.json`, `README.md`, and `session_XX.png`, plus each source journal, replay output, inspection report, simulation trace/report, `orders.csv`, `residuals.csv`, and `measurements.json`. An independent Python ledger must reconcile hedge fill quantities and residual exposure with Rust before a report is accepted. A successful fit also saves `model.json` with its hash. `validate` evaluates that one frozen candidate, enforces later non-overlapping sessions and the same strategy, sample threshold, and seed, and rejects reused journals or an altered model. It reports held-out errors without retuning or declaring a model ready for mainnet.
+
+To exercise the reporting pipeline offline, use the explicitly marked synthetic fixture. Its fills were generated by a test, not an exchange, and its reports remain labeled `synthetic_demo`.
+
+```sh
+work=$(mktemp -d)
+python -m research.calibration fit --allow-synthetic --min-samples 1 \
+  --log tests/fixtures/calibration-synthetic.jsonl --out "$work/demo"
+```
+
+The legacy `python -m research.followup calibrate --report ...` command remains available for a compact comparison of an existing fixed-fill report. Signed testnet observations still need to be collected before claiming execution calibration or transfer to mainnet.
+
 ## Tests
 
 ```sh
 cargo test --locked
-python -m unittest research.test_research
+cargo build --locked
+python -m unittest research.test_research research.test_calibration
 ```
 
 [GitHub Actions](.github/workflows/ci.yml) runs formatting, Clippy with warnings denied, and the Rust suite on Linux and macOS, plus the Python research tests on Linux. Tests use local TLS peers and fixture journals and require no exchange accounts. The recovery tests verify the complete generated intent stream through replay, including tamper detection.
@@ -363,7 +417,7 @@ cp "$work/values/execution_value.json" "$work/closed/closed_loop.json" "$work/"
 python -m research.followup_charts --out "$work"
 ```
 
-For venue calibration, use a finished signed testnet journal containing actual Lighter and Hyperliquid fills. Run fixed-fill comparisons with the journal’s instrument fees, fit assumptions using the calibration session, then check the same settings on another signed session. The checker requires a clean signed journal with fills on both legs and reports observed alongside simulated hedge completion, latency, residual exposure, and PnL.
+Use the [signed testnet calibration workflow](#signed-testnet-calibration) to capture sessions, select an execution timing model, and validate it on later sessions. For a compact comparison of an existing fixed-fill report, the original checker remains available:
 
 ```sh
 ./target/release/event-driven-mm simulate --log signed-testnet.jsonl \

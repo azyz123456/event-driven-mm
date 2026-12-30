@@ -423,7 +423,6 @@ impl Simulation {
         let now = self.current_us;
         if matches!(input, Input::Order { .. }) {
             self.order_updates += 1;
-            trace_line(trace, &self.scenario.name, now, "order_update", &input)?;
         }
         self.fill_messages += u64::from(matches!(input, Input::Fill { .. }));
         let point = self.signals.as_ref().and_then(|source| {
@@ -457,7 +456,20 @@ impl Simulation {
             .unwrap_or([Decimal::ZERO; 2]);
         self.engine.suppress_quote(suppressed);
         self.engine.widen_quotes(widen);
+        let order_input = trace
+            .as_ref()
+            .and_then(|_| matches!(input, Input::Order { .. }).then(|| input.clone()));
         let intents = self.engine.apply(self.anchor, now / 1000, input)?;
+        if let Some(input) = order_input {
+            trace_order(
+                trace,
+                &self.scenario.name,
+                now,
+                &self.engine,
+                &input,
+                "simulated",
+            )?;
+        }
         if self.signals.is_some() {
             for (idx, side) in [Side::Buy, Side::Sell].into_iter().enumerate() {
                 if let Some((price, size)) = self.engine.quote_opportunities[idx]
@@ -480,7 +492,7 @@ impl Simulation {
         }
         self.exposure.observe(now, &self.engine, true);
         for match_ in &self.engine.state.applied_fills {
-            trace_line(trace, &self.scenario.name, now, "fill", match_)?;
+            trace_fill(trace, &self.scenario.name, now, &self.engine, match_)?;
             if match_.venue == Venue::Hyperliquid && !match_.fill.maker {
                 self.hyper_taker_notional += match_.fill.price * match_.fill.size;
             }
@@ -508,6 +520,7 @@ impl Simulation {
             let at = (now + delay).max(self.next_send[index]);
             self.next_send[index] = at;
             trace_line(trace, &self.scenario.name, now, "intent", &intent)?;
+            trace_context(trace, &self.scenario.name, now, &self.engine, &intent)?;
             self.clock
                 .push(at, Scheduled::Outbound { generation, intent });
         }
@@ -717,7 +730,8 @@ pub fn run(
         if !observe {
             match &record.event {
                 Event::MakerIntent { intent } => {
-                    trace_line(&mut trace, "observed", now_us, "intent", intent)?
+                    trace_line(&mut trace, "observed", now_us, "intent", intent)?;
+                    trace_context(&mut trace, "observed", now_us, &original.engine, intent)?;
                 }
                 Event::TxFirstWrite {
                     first_write_elapsed_ns,
@@ -749,15 +763,28 @@ pub fn run(
             }
             _ => None,
         };
+        let observation_source = if record.receive_timing.is_some() {
+            "websocket"
+        } else {
+            "local_or_readback"
+        };
         original
             .apply(record, &mut io::sink())
             .with_context(|| format!("verify source record {seq}"))?;
         let Some(input) = work else {
             continue;
         };
+        trace_order(
+            &mut trace,
+            "observed",
+            now_us,
+            &original.engine,
+            &input,
+            observation_source,
+        )?;
         reference.exposure.observe(now_us, &original.engine, true);
         for applied in &original.engine.state.applied_fills {
-            trace_line(&mut trace, "observed", now_us, "fill", applied)?;
+            trace_fill(&mut trace, "observed", now_us, &original.engine, applied)?;
         }
         if let Input::Book { venue, .. } = &input
             && let Some((bid, ask)) = original.engine.state.venue(*venue).book.touch()
@@ -958,4 +985,97 @@ fn trace_line(
     )?;
     writeln!(trace)?;
     Ok(())
+}
+
+// Context and lifecycle observations use the same schema for measured and modeled
+// paths. They are diagnostics only and never feed back into strategy decisions.
+fn trace_context(
+    trace: &mut Option<impl Write>,
+    name: &str,
+    now: u64,
+    engine: &Engine,
+    intent: &Intent,
+) -> Result<()> {
+    if trace.is_none() || !matches!(intent.action, Action::Place { .. }) {
+        return Ok(());
+    }
+    let book = &engine.state.venue(intent.venue).book;
+    trace_line(
+        trace,
+        name,
+        now,
+        "intent_context",
+        &json!({
+            "intent_id": intent.id, "venue": intent.venue, "client": intent.client,
+            "touch": book.touch(), "book_fresh": engine.state.book_fresh(intent.venue, &engine.config),
+            "book_age_us": book.updated_ms.map(|at| now.saturating_sub(at * 1000)),
+        }),
+    )
+}
+
+fn trace_order(
+    trace: &mut Option<impl Write>,
+    name: &str,
+    now: u64,
+    engine: &Engine,
+    input: &Input,
+    source: &str,
+) -> Result<()> {
+    if trace.is_none() {
+        return Ok(());
+    }
+    if let Input::Order {
+        venue,
+        client,
+        oid,
+        status,
+        filled,
+    } = input
+    {
+        let client = client
+            .filter(|client| {
+                engine
+                    .state
+                    .orders
+                    .get(client)
+                    .is_some_and(|o| o.venue == *venue)
+            })
+            .or_else(|| oid.and_then(|oid| engine.state.client_for_oid(*venue, oid)));
+        if let Some(client) = client {
+            trace_line(
+                trace,
+                name,
+                now,
+                "order_update",
+                &json!({
+                    "type": "order", "venue": venue, "client": client, "oid": oid,
+                    "status": status, "filled": filled, "observation_source": source,
+                }),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn trace_fill(
+    trace: &mut Option<impl Write>,
+    name: &str,
+    now: u64,
+    engine: &Engine,
+    applied: &crate::maker::state::AppliedFill,
+) -> Result<()> {
+    if trace.is_none() {
+        return Ok(());
+    }
+    let mut fill = applied.fill.clone();
+    fill.client = fill
+        .client
+        .or_else(|| engine.state.client_for_oid(applied.venue, fill.oid));
+    trace_line(
+        trace,
+        name,
+        now,
+        "fill",
+        &json!({"venue": applied.venue, "fill": fill}),
+    )
 }
